@@ -7,16 +7,11 @@
   vars:
     custom_ssh_port: 2222
     created_username: "secadmin"
-    # Путь к локальному ключу на Control Node (для валидации)
     local_public_key_path: "~/.ssh/id_ed25519.pub"
     allow_nopasswd_sudo: false
-    # IP-адреса, которые Fail2ban никогда не забанит (твоя Control Node / VPN)
     fail2ban_ignoreip: "127.0.0.1/8 ::1"
 
   tasks:
-    # ==========================================
-    # 1. ПРОВЕРКА СУЩЕСТВОВАНИЯ SSH-КЛЮЧА
-    # ==========================================
     - name: Проверка наличия публичного SSH-ключ на Control Node
       delegate_to: localhost
       become: false
@@ -29,9 +24,6 @@
         msg: "ОШИБКА: Публичный ключ по пути {{ local_public_key_path }} не найден! Запуск плейбука прерван во избежание блокировки доступа."
       when: not ssh_key_stat.stat.exists
 
-    # ==========================================
-    # 2. ОБНОВЛЕНИЕ И УСТАНОВКА СОФТА
-    # ==========================================
     - name: Обновление кэша apt и апгрейд системы
       apt:
         update_cache: true
@@ -56,9 +48,6 @@
         remote_src: true
         mode: '0644'
 
-    # ==========================================
-    # 3. ИНИЦИАЛИЗАЦИЯ AIDE И ПРАВИЛА AUDITD
-    # ==========================================
     - name: Проверка, инициализирована ли рабочая база данных AIDE
       stat:
         path: /var/lib/aide/aide.db.gz
@@ -84,9 +73,6 @@
           -a always,exit -F arch=b64 -S execve -k exec_commands
       notify: reload_auditd_rules
 
-    # ==========================================
-    # 4. ХАРДНИНГ СЕТЕВОГО СТЕКА (SYSCTL)
-    # ==========================================
     - name: core-configuration 
       sysctl:
         name: "{{ item.name }}"
@@ -108,9 +94,6 @@
       command: sysctl --system
       changed_when: false
 
-    # ==========================================
-    # 5. ЮЗЕРЫ, ПРАВА И СТРОГИЙ LOCK ROOT
-    # ==========================================
     - name: Создание администратора
       user:
         name: "{{ created_username }}"
@@ -148,9 +131,6 @@
         - { path: '/etc/passwd', mode: '0644' }
         - { path: '/etc/crontab', mode: '0644' }
 
-    # ==========================================
-    # 6. НАСТРОЙКА SSH (ДО ФАЕРВОЛА) + ВАЛИДАЦИЯ ПОРТА ИЗВНЕ
-    # ==========================================
     - name: Применение безопасного шаблона sshd_config
       template:
         src: templates/sshd_config.j2
@@ -177,9 +157,6 @@
         msg: "ВНИМАНИЕ: SSH не запустился или недоступен извне на порту {{ custom_ssh_port }}!"
       when: sshd_config_status.changed
 
-    # ==========================================
-    # 7. НАСТРОЙКА ФАЕРВОЛА (UFW)
-    # ==========================================
     - name: Установка дефолтных политик UFW
       ufw:
         direction: "{{ item.direction }}"
@@ -206,9 +183,6 @@
       ufw:
         state: enabled
 
-    # ==========================================
-    # 8. НАСТРОЙКА FAIL2BAN (ЧЕРЕЗ COPY + CONTENT)
-    # ==========================================
     - name: Создание jail.local через copy + content
       copy:
         dest: /etc/fail2ban/jail.local
@@ -228,9 +202,6 @@
           backend = systemd
       notify: restart_fail2ban
 
-    # ==========================================
-    # 9. СТАРТ СЕРВИСОВ
-    # ==========================================
     - name: Включение автозапуска и проверка статуса служб
       systemd:
         name: "{{ item }}"
