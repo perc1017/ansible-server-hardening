@@ -3,8 +3,6 @@ Port {{ custom_ssh_port }}
 HostKey /etc/ssh/ssh_host_ed25519_key
 HostKey /etc/ssh/ssh_host_ecdsa_key
 
-AllowUsers {{ created_username }}
-
 PermitRootLogin no
 PasswordAuthentication no
 PubkeyAuthentication yes
