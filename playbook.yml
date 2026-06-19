@@ -1,0 +1,260 @@
+---
+- name: Настройка сервера
+  hosts: secured_servers
+  become: true
+  gather_facts: true
+
+  vars:
+    custom_ssh_port: 2222
+    created_username: "secadmin"
+    # Путь к локальному ключу на Control Node (для валидации)
+    local_public_key_path: "~/.ssh/id_ed25519.pub"
+    allow_nopasswd_sudo: false
+    # IP-адреса, которые Fail2ban никогда не забанит (твоя Control Node / VPN)
+    fail2ban_ignoreip: "127.0.0.1/8 ::1"
+
+  tasks:
+    # ==========================================
+    # 1. ПРОВЕРКА СУЩЕСТВОВАНИЯ SSH-КЛЮЧА
+    # ==========================================
+    - name: Проверка наличия публичного SSH-ключ на Control Node
+      delegate_to: localhost
+      become: false
+      stat:
+        path: "{{ local_public_key_path }}"
+      register: ssh_key_stat
+
+    - name: Прерывание, если SSH-ключ не найден
+      fail:
+        msg: "ОШИБКА: Публичный ключ по пути {{ local_public_key_path }} не найден! Запуск плейбука прерван во избежание блокировки доступа."
+      when: not ssh_key_stat.stat.exists
+
+    # ==========================================
+    # 2. ОБНОВЛЕНИЕ И УСТАНОВКА СОФТА
+    # ==========================================
+    - name: Обновление кэша apt и апгрейд системы
+      apt:
+        update_cache: true
+        upgrade: safe
+        cache_valid_time: 3600
+
+    - name: Установка пакетов безопасности
+      apt:
+        name:
+          - ufw
+          - fail2ban
+          - unattended-upgrades
+          - aide
+          - auditd
+          - sudo
+        state: present
+
+    - name: Включение автоапдейтов безопасности
+      copy:
+        src: /usr/share/unattended-upgrades/20auto-upgrades
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        remote_src: true
+        mode: '0644'
+
+    # ==========================================
+    # 3. ИНИЦИАЛИЗАЦИЯ AIDE И ПРАВИЛА AUDITD
+    # ==========================================
+    - name: Проверка, инициализирована ли рабочая база данных AIDE
+      stat:
+        path: /var/lib/aide/aide.db.gz
+      register: aide_db_stat
+
+    - name: Инициализация базы данных AIDE (aideinit)
+      command: aideinit
+      async: 600
+      poll: 10
+      when: not aide_db_stat.stat.exists
+
+    - name: Настройка кастомных правил Auditd
+      copy:
+        dest: /etc/audit/rules.d/audit.rules
+        mode: '0600'
+        content: |
+          -D
+          -b 8192
+          -w /etc/passwd -p wa -k passwd_changes
+          -w /etc/shadow -p wa -k shadow_changes
+          -w /etc/sudoers -p wa -k sudoers_changes
+          -w /etc/ssh/sshd_config -p wa -k sshd_config_changes
+          -a always,exit -F arch=b64 -S execve -k exec_commands
+      notify: reload_auditd_rules
+
+    # ==========================================
+    # 4. ХАРДНИНГ СЕТЕВОГО СТЕКА (SYSCTL)
+    # ==========================================
+    - name: core-configuration 
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: false
+      loop:
+        - { name: 'net.ipv4.tcp_syncookies', value: '1' }
+        - { name: 'net.ipv4.conf.all.rp_filter', value: '1' }
+        - { name: 'net.ipv4.conf.default.rp_filter', value: '1' }
+        - { name: 'net.ipv4.conf.all.accept_redirects', value: '0' }
+        - { name: 'net.ipv4.conf.default.accept_redirects', value: '0' }
+        - { name: 'net.ipv4.conf.all.secure_redirects', value: '0' }
+        - { name: 'net.ipv4.conf.all.accept_source_route', value: '0' }
+        - { name: 'net.ipv4.conf.default.accept_source_route', value: '0' }
+        - { name: 'net.ipv4.icmp_echo_ignore_broadcasts', value: '1' }
+
+    - name: Применение всех настроек sysctl за один раз
+      command: sysctl --system
+      changed_when: false
+
+    # ==========================================
+    # 5. ЮЗЕРЫ, ПРАВА И СТРОГИЙ LOCK ROOT
+    # ==========================================
+    - name: Создание администратора
+      user:
+        name: "{{ created_username }}"
+        shell: /bin/bash
+        groups: sudo
+        append: true
+
+    - name: Настройка Sudo
+      lineinfile:
+        path: /etc/sudoers.d/{{ created_username }}
+        line: "{{ created_username }} ALL=(ALL) {{ 'NOPASSWD:' if allow_nopasswd_sudo else '' }}ALL"
+        validate: 'visudo -cf %s'
+        create: true
+        mode: '0440'
+
+    - name: Добавление SSH-ключа для администратора
+      authorized_key:
+        user: "{{ created_username }}"
+        state: present
+        key: "{{ lookup('file', local_public_key_path) }}"
+
+    - name: root-pass-block
+      user:
+        name: root
+        password_lock: true
+
+    - name: Корректировка прав на системные конфиги
+      file:
+        path: "{{ item.path }}"
+        mode: "{{ item.mode }}"
+        owner: root
+        group: root
+      loop:
+        - { path: '/etc/shadow', mode: '0600' }
+        - { path: '/etc/passwd', mode: '0644' }
+        - { path: '/etc/crontab', mode: '0644' }
+
+    # ==========================================
+    # 6. НАСТРОЙКА SSH (ДО ФАЕРВОЛА) + ВАЛИДАЦИЯ ПОРТА ИЗВНЕ
+    # ==========================================
+    - name: Применение безопасного шаблона sshd_config
+      template:
+        src: templates/sshd_config.j2
+        dest: /etc/ssh/sshd_config
+        owner: root
+        group: root
+        mode: '0600'
+        validate: '/usr/sbin/sshd -t -f %s'
+      register: sshd_config_status
+      notify: listen_restart_ssh
+
+    - name: Немедленный перезапуск SSH для валидации доступности
+      meta: flush_handlers
+
+    - name: Ожидание доступности SSH на новом кастомном порту (Проверка извне с Control Node)
+      delegate_to: localhost
+      become: false
+      wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ custom_ssh_port }}"
+        state: started
+        delay: 2
+        timeout: 30
+        msg: "ВНИМАНИЕ: SSH не запустился или недоступен извне на порту {{ custom_ssh_port }}!"
+      when: sshd_config_status.changed
+
+    # ==========================================
+    # 7. НАСТРОЙКА ФАЕРВОЛА (UFW)
+    # ==========================================
+    - name: Установка дефолтных политик UFW
+      ufw:
+        direction: "{{ item.direction }}"
+        policy: "{{ item.policy }}"
+      loop:
+        - { direction: 'incoming', policy: 'deny' }
+        - { direction: 'outgoing', policy: 'allow' }
+
+    - name: Открытие портов в UFW (Включая кастомный SSH)
+      ufw:
+        rule: allow
+        port: "{{ item.port | string }}"
+        proto: tcp
+      loop:
+        - { port: "{{ custom_ssh_port }}" }
+        - { port: 80 }
+        - { port: 443 }
+
+    - name: Включение логирования UFW
+      ufw:
+        logging: "low"
+
+    - name: Включение фаервола UFW
+      ufw:
+        state: enabled
+
+    # ==========================================
+    # 8. НАСТРОЙКА FAIL2BAN (ЧЕРЕЗ COPY + CONTENT)
+    # ==========================================
+    - name: Создание jail.local через copy + content
+      copy:
+        dest: /etc/fail2ban/jail.local
+        mode: '0644'
+        content: |
+          [DEFAULT]
+          bantime = 1h
+          findtime = 10m
+          maxretry = 5
+          ignoreip = "{{ fail2ban_ignoreip }}"
+          usedns = no
+
+          [sshd]
+          enabled = true
+          port = {{ custom_ssh_port }}
+          logpath = /var/log/auth.log
+          backend = systemd
+      notify: restart_fail2ban
+
+    # ==========================================
+    # 9. СТАРТ СЕРВИСОВ
+    # ==========================================
+    - name: Включение автозапуска и проверка статуса служб
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - ssh
+        - fail2ban
+        - unattended-upgrades
+
+  handlers:
+    - name: Перезапуск службы SSH
+      service:
+        name: ssh
+        state: restarted
+      listen: listen_restart_ssh
+
+    - name: Перезапуск службы Fail2ban
+      service:
+        name: fail2ban
+        state: restarted
+      listen: restart_fail2ban
+
+    - name: Перезагрузка правил Auditd через augenrules
+      command: augenrules --load
+      changed_when: true
+      listen: reload_auditd_rules
